@@ -1,0 +1,162 @@
+Subject: [PATCH 7/7] goodixtls: support the GXFP3288 of the HUAWEI MateBook X (2017)
+
+The MateBook X (2017, Kaby Lake) carries the same Goodix GF3288 sensor family
+as the MateBook X Pro, under the ACPI ID GXFP3288 and with the older firmware
+GF3288_ST411SEC_APP_10021, whose TLS key sits where 11033 keeps it.
+
+- Match ACPI ID GXFP3288 (id table and DSDT lookup) instead of GXFP5187.
+- Add firmware GF3288_ST411SEC_APP_10021 with the 11033 key layout.
+- GPIO lines: never fall back to the MateBook X Pro's hardcoded lines (they
+  would be driven on an unknown board). Overrides GOODIXTLS_RESET_LINE,
+  GOODIXTLS_IRQ_LINE and GOODIXTLS_GPIOCHIP win over the ACPI _CRS lookup
+  (with a warning if they disagree); without either, opening fails.
+  On the MateBook X 2017 ACPI gives reset 58 (GPP_C10) and IRQ 23 (GPP_A23).
+- GOODIXTLS_GPIO_DRYRUN: log the resolved lines and stop before any GPIO or
+  SPI data access, to check them safely on new hardware.
+
+Applies on top of patches 0001-0006 (libfprint v1.94.100).
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libfprint/drivers/goodixtls/goodixtls.c b/libfprint/drivers/goodixtls/goodixtls.c
+index 4e62b91..181db41 100644
+--- a/libfprint/drivers/goodixtls/goodixtls.c
++++ b/libfprint/drivers/goodixtls/goodixtls.c
+@@ -87,10 +87,6 @@
+ #define GX_ACK_TIMEOUT_MS    200
+ #define GX_TLS_RX_TIMEOUT_MS 3000    /* the image takes a while to produce */
+ 
+-/* GPIO lines of the MateBook X Pro, used when the ACPI tables cannot be read. */
+-#define GX_IRQ_LINE_DEFAULT   23
+-#define GX_RESET_LINE_DEFAULT 58
+-
+ #define GX_TLS_ATTEMPTS      3
+ #define GX_PSK_ATTEMPTS      3
+ #define GX_FW_ATTEMPTS       3
+@@ -108,6 +104,9 @@ typedef struct
+ static const GxFirmware gx_firmwares[] = {
+   { "GF3288_ST411SEC_APP_11033", GOODIX_PSK_ADDR,       FALSE },
+   { "GF3288_ST411SEC_APP_11034", GOODIX_PSK_ADDR_11034, TRUE },
++  /* GXFP3288 of the MateBook X (2017): same key layout as 11033 (verified:
++   * TLS handshake and enrolment through fprintd). */
++  { "GF3288_ST411SEC_APP_10021", GOODIX_PSK_ADDR,       FALSE },
+ };
+ 
+ struct _FpiDeviceGoodixTls
+@@ -151,7 +150,7 @@ fpi_tod_shared_driver_get_type (void)
+ #endif
+ 
+ static const FpIdEntry goodixtls_id_table[] = {
+-  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_SPIDEV, .spi_acpi_id = "GXFP5187" },
++  { .udev_types = FPI_DEVICE_UDEV_SUBTYPE_SPIDEV, .spi_acpi_id = "GXFP3288" },
+   { .udev_types = 0 }
+ };
+ 
+@@ -608,7 +607,7 @@ gx_discover_gpios (gchar **chip_out, guint *reset_out, guint *irq_out)
+     return FALSE;
+   d = (const guint8 *) dsdt;
+   for (off = 0; off + 8 <= len; off++)
+-    if (memcmp (d + off, "GXFP5187", 8) == 0)
++    if (memcmp (d + off, "GXFP3288", 8) == 0)
+       {
+         found = TRUE;
+         break;
+@@ -687,19 +686,65 @@ gx_open_gpios (FpiDeviceGoodixTls *self, GError **error)
+   guint irq_line;
+   int chip;
+ 
++  const gchar *env_reset = g_getenv ("GOODIXTLS_RESET_LINE");
++  const gchar *env_irq = g_getenv ("GOODIXTLS_IRQ_LINE");
++  const gchar *env_chip = g_getenv ("GOODIXTLS_GPIOCHIP");
++  g_autofree gchar *acpi_chip = NULL;
++  guint acpi_reset = 0, acpi_irq = 0;
++  gboolean have_acpi;
++
+   g_clear_pointer (&self->gpiochip, g_free);
+-  if (gx_discover_gpios (&self->gpiochip, &self->reset_line, &irq_line))
++
++  /* GXFP3288 (MateBook X 2017): never fall back to another board's lines.
++   * Explicit overrides win; otherwise the ACPI _CRS lookup must succeed. */
++  have_acpi = gx_discover_gpios (&acpi_chip, &acpi_reset, &acpi_irq);
++  if (have_acpi)
++    fp_info ("gpio: ACPI _CRS gives %s reset %u irq %u", acpi_chip,
++             acpi_reset, acpi_irq);
++  else
++    fp_info ("gpio: ACPI _CRS lookup for GXFP3288 failed");
++
++  if (env_reset || env_irq)
+     {
+-      fp_dbg ("gpio: %s reset %u irq %u, from ACPI _CRS", self->gpiochip,
+-              self->reset_line, irq_line);
++      guint64 r, q;
++
++      if (!env_reset || !env_irq ||
++          !g_ascii_string_to_unsigned (env_reset, 10, 0, 511, &r, NULL) ||
++          !g_ascii_string_to_unsigned (env_irq, 10, 0, 511, &q, NULL))
++        {
++          g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                       "GOODIXTLS_RESET_LINE and GOODIXTLS_IRQ_LINE must both "
++                       "be set to line numbers (0-511)");
++          return FALSE;
++        }
++      self->gpiochip = g_strdup (env_chip ? env_chip : "/dev/gpiochip0");
++      self->reset_line = r;
++      irq_line = q;
++      if (have_acpi && (acpi_reset != r || acpi_irq != q))
++        fp_warn ("gpio: overrides (reset %u irq %u) differ from ACPI _CRS "
++                 "(reset %u irq %u)", (guint) r, (guint) q, acpi_reset, acpi_irq);
++    }
++  else if (have_acpi)
++    {
++      self->gpiochip = g_steal_pointer (&acpi_chip);
++      self->reset_line = acpi_reset;
++      irq_line = acpi_irq;
+     }
+   else
+     {
+-      self->gpiochip = g_strdup ("/dev/gpiochip0");
+-      self->reset_line = GX_RESET_LINE_DEFAULT;
+-      irq_line = GX_IRQ_LINE_DEFAULT;
+-      fp_warn ("gpio: ACPI lookup failed; using the MateBook X Pro lines "
+-               "(reset %u, irq %u)", self->reset_line, irq_line);
++      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
++                   "cannot determine the GPIO lines from ACPI; set "
++                   "GOODIXTLS_RESET_LINE and GOODIXTLS_IRQ_LINE");
++      return FALSE;
++    }
++
++  fp_info ("gpio: using %s reset %u irq %u", self->gpiochip, self->reset_line,
++           irq_line);
++  if (g_getenv ("GOODIXTLS_GPIO_DRYRUN"))
++    {
++      g_set_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
++                   "GOODIXTLS_GPIO_DRYRUN set: stopping before any GPIO access");
++      return FALSE;
+     }
+ 
+   chip = open (self->gpiochip, O_RDWR | O_CLOEXEC);
+@@ -2102,13 +2147,13 @@ gx_identify_firmware (FpiDeviceGoodixTls *self)
+       f = &gx_firmwares[i];
+       if (g_str_equal (fw, f->version))
+         {
+-          fp_info ("GXFP5187 firmware: %s (key at 0x%08x, read %s enable)",
++          fp_info ("GXFP3288 firmware: %s (key at 0x%08x, read %s enable)",
+                    fw, f->psk_addr, f->psk_after_enable ? "after" : "before");
+           return f;
+         }
+     }
+   f = &gx_firmwares[0];
+-  fp_warn ("unknown GXFP5187 firmware %s; trying the key layout of %s "
++  fp_warn ("unknown GXFP3288 firmware %s; trying the key layout of %s "
+            "(0x%08x). If the TLS handshake fails, this firmware needs support.",
+            fw, f->version, f->psk_addr);
+   return f;
+@@ -2284,7 +2329,7 @@ fpi_device_goodixtls_class_init (FpiDeviceGoodixTlsClass *klass)
+   FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
+ 
+   dev_class->id = "goodixtls";
+-  dev_class->full_name = "Goodix GXFP5187 SPI (TLS-PSK)";
++  dev_class->full_name = "Goodix GXFP3288 SPI (TLS-PSK)";
+   dev_class->type = FP_DEVICE_TYPE_UDEV;
+   dev_class->id_table = goodixtls_id_table;
+   dev_class->scan_type = FP_SCAN_TYPE_PRESS;

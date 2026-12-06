@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Desktop Entry]
+Type=Application
+Name=Fingerprints
+Comment=Enroll, test and delete fingerprints for unlocking and login
+Exec=@BINDIR@/fingerprint-manager
+Icon=auth-fingerprint-symbolic
+Terminal=false
+Categories=Settings;Security;GTK;
+Keywords=fingerprint;fprint;biometric;login;unlock;
+StartupNotify=true

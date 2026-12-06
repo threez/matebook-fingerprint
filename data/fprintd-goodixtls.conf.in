@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run fprintd with the patched libfprint (goodixtls driver for the GXFP3288).
+# Only fprintd loads it; Fedora's libfprint package stays untouched.
+[Service]
+Environment=LD_LIBRARY_PATH=@LIBDIR@
+# Reset and IRQ lines of the sensor: gpiochip0 lines 58 (GPP_C10) and 23
+# (GPP_A23), decoded from the DSDT's \_SB.SPBA._CRS. Pinned so the driver does
+# not depend on reading the DSDT; it warns if ACPI ever disagrees.
+Environment=GOODIXTLS_RESET_LINE=58 GOODIXTLS_IRQ_LINE=23
+DeviceAllow=/dev/gpiochip0 rw

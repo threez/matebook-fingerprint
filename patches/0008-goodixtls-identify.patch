@@ -1,0 +1,309 @@
+Subject: [PATCH 8/8] goodixtls: identify, so that any enrolled finger unlocks
+
+Without identification, fprintd verifies "any finger" (lock screen, login,
+sudo) against the first enrolled finger only, and asks for that one by name.
+
+Identify captures once and scores the capture against every template in the
+gallery, exactly as verify does against one; the best-scoring template decides
+with the same threshold, and only it may acquire the capture into its adaptive
+store, under the same rules. An empty gallery (fprintd's duplicate check before
+the first enrolment) is answered at once, without asking for a touch.
+
+Side effects through fprintd: before each enrolment it now runs a duplicate
+check, which costs one touch and shows up as one extra enrol stage (16), and
+an identification gives a foreign finger one chance per enrolled template.
+
+Applies on top of patches 0001-0007.
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/libfprint/drivers/goodixtls/goodixtls.c b/libfprint/drivers/goodixtls/goodixtls.c
+index 181db41..ca9005f 100644
+--- a/libfprint/drivers/goodixtls/goodixtls.c
++++ b/libfprint/drivers/goodixtls/goodixtls.c
+@@ -1629,14 +1629,45 @@ gx_adapt_sweep (void)
+ /*  Enrolment and verification state machine                          */
+ /* ------------------------------------------------------------------ */
+ 
++/* A template a capture is scored against: the one of a verification, or each
++ * one of an identification gallery. */
+ typedef struct
+ {
+-  gboolean        verifying;
+-  GPtrArray      *views;      /* enrol: views so far; verify: template + store */
+-  guint           n_adapt;    /* verify: how many of @views come from the store */
+-  gchar          *adapt_path; /* verify: the template's adaptive store */
+-  GxSiftFeatures *probe;      /* verify: the capture being scored */
+-  int             score;      /* verify: its fused score */
++  FpPrint   *print;       /* libfprint's, valid for the whole operation */
++  GPtrArray *views;       /* its views, then those of its adaptive store */
++  guint      n_adapt;     /* how many of @views come from the store */
++  gchar     *adapt_path;  /* its adaptive store */
++  int        score;       /* fused score of the capture */
++} GxCandidate;
++
++static GxCandidate *
++gx_candidate_new (FpPrint *print)
++{
++  GxCandidate *c = g_new0 (GxCandidate, 1);
++
++  c->print = print;
++  c->views = g_ptr_array_new_with_free_func ((GDestroyNotify) gx_sift_free);
++  gx_views_from_print (print, c->views);
++  c->adapt_path = gx_adapt_path (print);
++  c->n_adapt = gx_adapt_load (c->adapt_path, c->views);
++  return c;
++}
++
++static void
++gx_candidate_free (GxCandidate *c)
++{
++  g_clear_pointer (&c->views, g_ptr_array_unref);
++  g_clear_pointer (&c->adapt_path, g_free);
++  g_free (c);
++}
++
++typedef struct
++{
++  gboolean        verifying;  /* verify or identify: score one capture */
++  gboolean        identifying; /* identify: report which template matched */
++  GPtrArray      *views;      /* enrol: views so far */
++  GPtrArray      *cands;      /* verify, identify: GxCandidate, one per template */
++  GxSiftFeatures *probe;      /* verify, identify: the capture being scored */
+   int             stage;      /* enrol: presses accepted so far */
+   int             polls;      /* detection polls in the current wait state */
+   int             landing;    /* polls since the finger was first seen */
+@@ -1648,7 +1679,7 @@ static void
+ gx_task_free (GxTask *t)
+ {
+   g_clear_pointer (&t->views, g_ptr_array_unref);
+-  g_clear_pointer (&t->adapt_path, g_free);
++  g_clear_pointer (&t->cands, g_ptr_array_unref);
+   g_clear_pointer (&t->probe, gx_sift_free);
+   g_clear_pointer (&t->island, gx_sift_island_free);
+   g_free (t);
+@@ -1694,7 +1725,6 @@ typedef struct
+   FpDevice       *dev;
+   GxSiftFeatures *feat;      /* capture result, NULL on failure */
+   GPtrArray      *extra;     /* enrol: additional views of the same press */
+-  int             score;     /* verify: fused score of @feat */
+   gboolean        ok;
+   GError         *error;     /* open: why it failed */
+ } GxWork;
+@@ -1725,6 +1755,7 @@ gx_capture_thread (GTask *task, gpointer src, gpointer data, GCancellable *c)
+   FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS (w->dev);
+   GxTask *t = fpi_ssm_get_data (w->ssm);
+   int extra;
++  guint i;
+ 
+   w->feat = gx_capture_features (self);
+   w->ok = w->feat != NULL;
+@@ -1734,9 +1765,14 @@ gx_capture_thread (GTask *task, gpointer src, gpointer data, GCancellable *c)
+   if (t->verifying)
+     {
+       /* Scored here rather than on the main loop: matching against up to
+-       * fifty views takes tens of milliseconds of processor time. t->views
+-       * is read-only while the capture runs. */
+-      w->score = gx_sift_fused_score (t->views, w->feat);
++       * fifty views takes tens of milliseconds of processor time, per
++       * template. The main loop leaves t->cands alone while the capture runs. */
++      for (i = 0; i < t->cands->len; i++)
++        {
++          GxCandidate *cand = g_ptr_array_index (t->cands, i);
++
++          cand->score = gx_sift_fused_score (cand->views, w->feat);
++        }
+       goto out;
+     }
+ 
+@@ -1859,7 +1895,6 @@ gx_capture_done (GObject *src, GAsyncResult *res, gpointer user_data)
+        * foreign finger scored 3 on a first capture and 20 on a second. Retries
+        * happen on image quality only (above), never on the score. */
+       t->probe = g_steal_pointer (&w->feat);
+-      t->score = w->score;
+     }
+   else
+     {
+@@ -2034,47 +2069,82 @@ gx_enroll_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+   fpi_device_enroll_complete (dev, g_object_ref (print), NULL);
+ }
+ 
++/* Reports the outcome of a verify or identify: @match is the template that
++ * matched, NULL for no match or with a retry @error. */
+ static void
+-gx_verify_done (FpiSsm *ssm, FpDevice *dev, GError *error)
++gx_match_report (FpDevice *dev, GxTask *t, GxCandidate *match, GError *error)
++{
++  if (t->identifying)
++    fpi_device_identify_report (dev, match ? match->print : NULL, NULL, error);
++  else
++    fpi_device_verify_report (dev, error ? FPI_MATCH_ERROR
++                                         : match ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
++                              NULL, error);
++}
++
++static void
++gx_match_complete (FpDevice *dev, GxTask *t, GError *error)
++{
++  if (t->identifying)
++    fpi_device_identify_complete (dev, error);
++  else
++    fpi_device_verify_complete (dev, error);
++}
++
++static void
++gx_match_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+ {
+   GxTask *t = fpi_ssm_get_data (ssm);
++  GxCandidate *best = NULL;
++  guint i;
+ 
+   if (error)
+     {
+       if (error->domain == FP_DEVICE_RETRY)
+-        fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL, g_steal_pointer (&error));
+-      fpi_device_verify_complete (dev, error);
++        gx_match_report (dev, t, NULL, g_steal_pointer (&error));
++      gx_match_complete (dev, t, error);
+       return;
+     }
+   if (!t->probe)
+     {
+-      fpi_device_verify_report (dev, FPI_MATCH_ERROR, NULL,
+-        fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
+-      fpi_device_verify_complete (dev, NULL);
++      gx_match_report (dev, t, NULL, fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
++      gx_match_complete (dev, t, NULL);
+       return;
+     }
+ 
+-  fp_info ("verify: %d matches (threshold %d, %u views + %u acquired)",
+-           t->score, GX_MATCH_THRESHOLD, t->views->len - t->n_adapt, t->n_adapt);
++  /* The best-scoring template decides, so an identification accepts exactly
++   * when verifying against that template alone would have. What it adds is
++   * one chance per template for a foreign finger: the gap between
++   * GX_MATCH_THRESHOLD and the measured impostor scores (0, at most 7) has to
++   * absorb that, and does for a handful of enrolled fingers. */
++  for (i = 0; i < t->cands->len; i++)
++    {
++      GxCandidate *c = g_ptr_array_index (t->cands, i);
++
++      fp_info ("%s: %d matches with finger %d (threshold %d, %u views + %u acquired)",
++               t->identifying ? "identify" : "verify", c->score,
++               (int) fp_print_get_finger (c->print), GX_MATCH_THRESHOLD,
++               c->views->len - c->n_adapt, c->n_adapt);
++      if (!best || c->score > best->score)
++        best = c;
++    }
+ 
+   /* A stale background costs one attempt at most: see GX_BG_MAX_AGE_S. */
+-  if (t->score < GX_MATCH_THRESHOLD)
++  if (best->score < GX_MATCH_THRESHOLD)
+     FPI_DEVICE_GOODIXTLS (dev)->bg_time = 0;
+ 
+   /* Acquisition window. The lower bound means certain identity; the upper
+    * bound means the area is already well covered. Weak poses — precisely the
+    * ones missing from the template — are excluded on purpose, being too
+-   * uncertain to trust. */
+-  if (t->score >= GX_ADAPT_MIN &&
+-      t->score <= (int) (GX_ADAPT_MAX_FRAC * t->probe->n) &&
+-      t->n_adapt < GX_ADAPT_VIEWS &&
+-      gx_adapt_append (t->adapt_path, t->probe))
+-    fp_info ("adaptive store: view acquired (%u/%d)", t->n_adapt + 1, GX_ADAPT_VIEWS);
++   * uncertain to trust. Only the template that matched learns from it. */
++  if (best->score >= GX_ADAPT_MIN &&
++      best->score <= (int) (GX_ADAPT_MAX_FRAC * t->probe->n) &&
++      best->n_adapt < GX_ADAPT_VIEWS &&
++      gx_adapt_append (best->adapt_path, t->probe))
++    fp_info ("adaptive store: view acquired (%u/%d)", best->n_adapt + 1, GX_ADAPT_VIEWS);
+ 
+-  fpi_device_verify_report (dev, t->score >= GX_MATCH_THRESHOLD ? FPI_MATCH_SUCCESS
+-                                                                : FPI_MATCH_FAIL,
+-                            NULL, NULL);
+-  fpi_device_verify_complete (dev, NULL);
++  gx_match_report (dev, t, best->score >= GX_MATCH_THRESHOLD ? best : NULL, NULL);
++  gx_match_complete (dev, t, NULL);
+ }
+ 
+ static void
+@@ -2101,23 +2171,64 @@ gx_dev_enroll (FpDevice *dev)
+   fpi_ssm_start (ssm, gx_enroll_done);
+ }
+ 
++/* Verify and identify: capture once and score it against every candidate. */
+ static void
+-gx_dev_verify (FpDevice *dev)
++gx_match_start (FpDevice *dev, GxTask *t)
+ {
+   FpiSsm *ssm = fpi_ssm_new (dev, gx_run_state, GX_ST_NUM);
++
++  fpi_ssm_set_data (ssm, t, (GDestroyNotify) gx_task_free);
++  fpi_ssm_start (ssm, gx_match_done);
++}
++
++static GxTask *
++gx_match_task_new (gboolean identifying)
++{
+   GxTask *t = g_new0 (GxTask, 1);
++
++  t->verifying = TRUE;
++  t->identifying = identifying;
++  t->cands = g_ptr_array_new_with_free_func ((GDestroyNotify) gx_candidate_free);
++  return t;
++}
++
++static void
++gx_dev_verify (FpDevice *dev)
++{
++  GxTask *t = gx_match_task_new (FALSE);
+   FpPrint *tmpl = NULL;
+ 
+   /* Load the template and its adaptive store once, up front. */
+-  t->verifying = TRUE;
+-  t->views = g_ptr_array_new_with_free_func ((GDestroyNotify) gx_sift_free);
+   fpi_device_get_verify_data (dev, &tmpl);
+-  gx_views_from_print (tmpl, t->views);
+-  t->adapt_path = gx_adapt_path (tmpl);
+-  t->n_adapt = gx_adapt_load (t->adapt_path, t->views);
++  g_ptr_array_add (t->cands, gx_candidate_new (tmpl));
++  gx_match_start (dev, t);
++}
+ 
+-  fpi_ssm_set_data (ssm, t, (GDestroyNotify) gx_task_free);
+-  fpi_ssm_start (ssm, gx_verify_done);
++/* Identification is what lets any enrolled finger unlock: without it fprintd
++ * verifies "any finger" against the first enrolled one only. Matching is
++ * done here on the host, so it is the verification above against several
++ * templates at once. */
++static void
++gx_dev_identify (FpDevice *dev)
++{
++  GPtrArray *gallery = NULL;
++  GxTask *t;
++  guint i;
++
++  fpi_device_get_identify_data (dev, &gallery);
++  if (!gallery || gallery->len == 0)
++    {
++      /* fprintd's duplicate check before the very first enrolment: nothing
++       * to compare with, so do not ask for a touch. */
++      fpi_device_identify_report (dev, NULL, NULL, NULL);
++      fpi_device_identify_complete (dev, NULL);
++      return;
++    }
++
++  t = gx_match_task_new (TRUE);
++  for (i = 0; i < gallery->len; i++)
++    g_ptr_array_add (t->cands, gx_candidate_new (g_ptr_array_index (gallery, i)));
++  gx_match_start (dev, t);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -2340,6 +2451,7 @@ fpi_device_goodixtls_class_init (FpiDeviceGoodixTlsClass *klass)
+   dev_class->close = gx_dev_close;
+   dev_class->enroll = gx_dev_enroll;
+   dev_class->verify = gx_dev_verify;
++  dev_class->identify = gx_dev_identify;
+ 
+   G_OBJECT_CLASS (klass)->finalize = fpi_device_goodixtls_finalize;
+ 

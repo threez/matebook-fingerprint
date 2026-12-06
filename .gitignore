@@ -1,0 +1,12 @@
+# build tree (make clean)
+/_build/
+__pycache__/
+/fprint-gui/tests/out/
+
+# local bring-up material, not part of the project: libfprint checkout,
+# ACPI table dumps, probe programs, logs and root scripts
+/libfprint/
+/acpi/
+/probe/
+/scripts/
+/sigfrodr/
